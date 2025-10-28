@@ -6,12 +6,14 @@ public final class DiagnosticsRunner {
   private let timeout: Int
   private let ignoreNames: Set<String>
   private let ignoreGlobs: [String]
+  private let includeTests: Bool
 
-  public init(root: URL, timeoutSeconds: Int, ignoreNames: [String] = [], ignoreGlobs: [String] = []) {
+  public init(root: URL, timeoutSeconds: Int, ignoreNames: [String] = [], ignoreGlobs: [String] = [], includeTests: Bool = false) {
     self.root = root
     self.timeout = max(10, timeoutSeconds)
     self.ignoreNames = Set(ignoreNames)
     self.ignoreGlobs = ignoreGlobs
+    self.includeTests = includeTests
   }
 
   public func run(profile: ProjectProfile) -> DiagnosticsReport {
@@ -39,7 +41,7 @@ public final class DiagnosticsRunner {
     }
 
     // Python
-    let pyFiles = collectFiles(withExtensions: ["py"])
+    let pyFiles = collectFiles(withExtensions: ["py"], includeTests: includeTests)
     if !pyFiles.isEmpty {
       langs.append(filterLang(runPython(pyFiles: pyFiles)))
     }
@@ -58,7 +60,9 @@ public final class DiagnosticsRunner {
     var issues: [Diagnostic] = []
     let tool = "swift build"
     if let swift = Exec.which("swift") {
-      let res = Exec.run(launchPath: swift, args: ["build", "-c", "debug"], cwd: root, timeoutSeconds: timeout)
+      var args = ["build", "-c", "debug"]
+      if includeTests { args.append("--build-tests") }
+      let res = Exec.run(launchPath: swift, args: args, cwd: root, timeoutSeconds: timeout)
       issues.append(contentsOf: Parsers.parseSwift(res.stdout, res.stderr))
     } else {
       Console.warn("swift not found in PATH; skipping Swift diagnostics")
@@ -128,6 +132,26 @@ public final class DiagnosticsRunner {
       }
     }
 
+    // When including tests, run eslint over common test globs to catch syntax/import issues in tests
+    if includeTests {
+      let addEslintChecks: (_ globs: [String], _ lang: String) -> Void = { globs, lang in
+        if let npx = Exec.which("npx") {
+          let res = Exec.run(launchPath: npx, args: ["-y", "eslint", "-f", "unix"] + globs, cwd: self.root, timeoutSeconds: self.timeout)
+          issues.append(contentsOf: Parsers.parseUnixStyle(res.stdout, res.stderr, language: lang, tool: "eslint"))
+        } else if let eslint = Exec.which("eslint") {
+          let res = Exec.run(launchPath: eslint, args: ["-f", "unix"] + globs, cwd: self.root, timeoutSeconds: self.timeout)
+          issues.append(contentsOf: Parsers.parseUnixStyle(res.stdout, res.stderr, language: lang, tool: "eslint"))
+        } else {
+          Console.warn("eslint not found; skipping JS/TS test file diagnostics")
+        }
+      }
+      if hasTS {
+        addEslintChecks(["**/*.test.ts","**/*.spec.ts","**/*.test.tsx","**/*.spec.tsx"], "typescript")
+      } else {
+        addEslintChecks(["**/*.test.js","**/*.spec.js","**/*.test.jsx","**/*.spec.jsx"], "javascript")
+      }
+    }
+
     return LanguageDiagnostics(name: hasTS ? "typescript" : "javascript", tool: usedTool, issues: issues)
   }
 
@@ -167,6 +191,15 @@ public final class DiagnosticsRunner {
       for pkgPath in relPkgs {
         let res = Exec.run(launchPath: go, args: ["build", "-gcflags=all=-e", pkgPath], cwd: root, timeoutSeconds: timeout)
         issues.append(contentsOf: Parsers.parseGo(res.stdout, res.stderr))
+        if includeTests {
+          #if os(Windows)
+          let devNull = "NUL"
+          #else
+          let devNull = "/dev/null"
+          #endif
+          let resT = Exec.run(launchPath: go, args: ["test", "-c", "-o", devNull, pkgPath], cwd: root, timeoutSeconds: timeout)
+          issues.append(contentsOf: Parsers.parseGo(resT.stdout, resT.stderr))
+        }
       }
     } else {
       for pkg in pkgs {
@@ -174,6 +207,15 @@ public final class DiagnosticsRunner {
         if isIgnoredImportPath(pkg) { continue }
         let res = Exec.run(launchPath: go, args: ["build", "-gcflags=all=-e", pkg], cwd: root, timeoutSeconds: timeout)
         issues.append(contentsOf: Parsers.parseGo(res.stdout, res.stderr))
+        if includeTests {
+          #if os(Windows)
+          let devNull = "NUL"
+          #else
+          let devNull = "/dev/null"
+          #endif
+          let resT = Exec.run(launchPath: go, args: ["test", "-c", "-o", devNull, pkg], cwd: root, timeoutSeconds: timeout)
+          issues.append(contentsOf: Parsers.parseGo(resT.stdout, resT.stderr))
+        }
       }
     }
 
@@ -236,6 +278,10 @@ public final class DiagnosticsRunner {
     if let cargo = Exec.which("cargo") {
       let res = Exec.run(launchPath: cargo, args: ["check", "--color", "never"], cwd: root, timeoutSeconds: timeout)
       issues.append(contentsOf: Parsers.parseRust(res.stdout, res.stderr))
+      if includeTests {
+        let resT = Exec.run(launchPath: cargo, args: ["test", "--no-run", "--color", "never"], cwd: root, timeoutSeconds: timeout)
+        issues.append(contentsOf: Parsers.parseRust(resT.stdout, resT.stderr))
+      }
     } else {
       Console.warn("cargo not found; skipping Rust diagnostics")
     }
@@ -261,22 +307,24 @@ public final class DiagnosticsRunner {
   private func runJava() -> LanguageDiagnostics {
     var issues: [Diagnostic] = []
     if FileManager.default.fileExists(atPath: root.appendingPathComponent("pom.xml").path), let mvn = Exec.which("mvn") {
-      let res = Exec.run(launchPath: mvn, args: ["-q", "-DskipTests", "compile"], cwd: root, timeoutSeconds: timeout)
+      let args = includeTests ? ["-q", "-DskipTests", "test-compile"] : ["-q", "-DskipTests", "compile"]
+      let res = Exec.run(launchPath: mvn, args: args, cwd: root, timeoutSeconds: timeout)
       issues.append(contentsOf: Parsers.parseJava(res.stdout, res.stderr))
-      return LanguageDiagnostics(name: "java", tool: "mvn compile", issues: issues)
+      return LanguageDiagnostics(name: "java", tool: includeTests ? "mvn test-compile" : "mvn compile", issues: issues)
     }
     if (FileManager.default.fileExists(atPath: root.appendingPathComponent("build.gradle").path) ||
         FileManager.default.fileExists(atPath: root.appendingPathComponent("build.gradle.kts").path)),
        let gradle = Exec.which("gradle") ?? Exec.which("gradlew") {
-      let res = Exec.run(launchPath: gradle, args: ["-q", "classes"], cwd: root, timeoutSeconds: timeout)
+      let task = includeTests ? "testClasses" : "classes"
+      let res = Exec.run(launchPath: gradle, args: ["-q", task], cwd: root, timeoutSeconds: timeout)
       issues.append(contentsOf: Parsers.parseJava(res.stdout, res.stderr))
-      return LanguageDiagnostics(name: "java", tool: "gradle classes", issues: issues)
+      return LanguageDiagnostics(name: "java", tool: "gradle \(task)", issues: issues)
     }
     Console.warn("No Maven/Gradle found; skipping Java diagnostics")
     return LanguageDiagnostics(name: "java", tool: "javac/maven", issues: issues)
   }
 
-  private func collectFiles(withExtensions exts: [String]) -> [URL] {
+  private func collectFiles(withExtensions exts: [String], includeTests: Bool) -> [URL] {
     guard let enumr = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey], options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
       return []
     }
@@ -285,6 +333,7 @@ public final class DiagnosticsRunner {
       if isIgnoredURL(f) { continue }
       if (try? f.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false {
         if exts.contains(f.pathExtension.lowercased()) {
+          if !includeTests && TestHeuristics.isTestFile(f) { continue }
           files.append(f)
         }
       }
@@ -340,3 +389,4 @@ private func isoNow() -> String {
   f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
   return f.string(from: Date())
 }
+
